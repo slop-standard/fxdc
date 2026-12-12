@@ -1,0 +1,10 @@
+services:
+  fxdc:
+    image: registry.stdd.dev/fxdc:latest
+    container_name: fxdc
+    restart: unless-stopped
+    init: true
+    ports:
+      - "${PORT:-3000}:${PORT:-3000}"
+    environment:
+      PORT: "${PORT:-3000}"
