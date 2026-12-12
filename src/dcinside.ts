@@ -1,4 +1,5 @@
 import { parse, NodeType, type HTMLElement, type Node } from 'node-html-parser';
+import { fetchWithRedirects, readBodyWithLimit, withOutboundSlot } from './http';
 
 const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) ' +
@@ -7,6 +8,8 @@ const USER_AGENT =
 
 const REQUEST_TIMEOUT_MS = 15_000;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_DESCRIPTION_CHARS = 8_192;
+const MAX_MEDIA_ITEMS = 30;
 
 const FALLBACK_TITLE = '알 수 없음';
 const FALLBACK_DESCRIPTION = '유효하지 않은 게시물입니다.';
@@ -55,67 +58,32 @@ type FetchedPage = {
 };
 
 async function fetchHtml(url: string, referer?: string): Promise<FetchedPage> {
-  const response = await fetch(url, {
-    headers: {
-      'User-Agent': USER_AGENT,
-      'Accept-Language': 'ko-KR,ko;q=0.9,en;q=0.8',
-      Accept: 'text/html,application/xhtml+xml',
-      ...(referer === undefined ? {} : { Referer: referer }),
-    },
-    redirect: 'follow',
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  return withOutboundSlot(async () => {
+    const { response, url: finalUrl } = await fetchWithRedirects(
+      url,
+      {
+        headers: {
+          'User-Agent': USER_AGENT,
+          'Accept-Language': 'ko-KR,ko;q=0.9,en;q=0.8',
+          Accept: 'text/html,application/xhtml+xml',
+          ...(referer === undefined ? {} : { Referer: referer }),
+        },
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      },
+      isAllowedPageUrl,
+    );
+
+    if (!response.ok) {
+      throw new Error(`dcinside responded with ${response.status}`);
+    }
+
+    const body = await readBodyWithLimit(response, MAX_RESPONSE_BYTES);
+
+    return {
+      html: new TextDecoder('utf-8').decode(body),
+      url: finalUrl.href,
+    };
   });
-
-  if (!response.ok) {
-    throw new Error(`dcinside responded with ${response.status}`);
-  }
-
-  if (response.body === null) {
-    throw new Error('dcinside response had no body');
-  }
-
-  const chunks: Uint8Array[] = [];
-  const reader = response.body.getReader();
-  let total = 0;
-
-  while (true) {
-    const { done, value } = await reader.read();
-
-    if (done) {
-      break;
-    }
-
-    if (value === undefined) {
-      continue;
-    }
-
-    total += value.byteLength;
-
-    if (total > MAX_RESPONSE_BYTES) {
-      await reader.cancel();
-      break;
-    }
-
-    chunks.push(value);
-  }
-
-  return {
-    html: new TextDecoder('utf-8').decode(concatChunks(chunks)),
-    url: response.url,
-  };
-}
-
-function concatChunks(chunks: Uint8Array[]): Uint8Array {
-  const length = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
-  const merged = new Uint8Array(length);
-  let offset = 0;
-
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-
-  return merged;
 }
 
 async function parseEmbedData(
@@ -170,10 +138,11 @@ async function parseEmbedData(
   const bodyElement = root.querySelector('.write_div');
   const bodyText =
     bodyElement === null ? null : extractBodyText(bodyElement);
-  const description =
+  const description = (
     bodyText !== null
       ? bodyText
-      : meta.get('og:description') ?? meta.get('twitter:description') ?? '';
+      : meta.get('og:description') ?? meta.get('twitter:description') ?? ''
+  ).slice(0, MAX_DESCRIPTION_CHARS);
 
   return {
     title,
@@ -182,7 +151,7 @@ async function parseEmbedData(
     username,
     userUrl,
     description,
-    media: await collectMedia(root, pageUrl),
+    media: (await collectMedia(root, pageUrl)).slice(0, MAX_MEDIA_ITEMS),
     upvotes: readNumber(root, upvoteSelectors(target.postNo)),
     downvotes: readNumber(root, downvoteSelectors(target.postNo)),
     views: readNumber(root, ['.view_content_wrap .gall_count', '.gall_count']),
@@ -628,6 +597,10 @@ function isAllowedGalleryHost(hostname: string): boolean {
 
 function isAllowedMediaHost(hostname: string): boolean {
   return MEDIA_HOSTS.some((host) => hostname === host || hostname.endsWith(`.${host}`));
+}
+
+function isAllowedPageUrl(url: URL): boolean {
+  return url.protocol === 'https:' && isAllowedMediaHost(url.hostname);
 }
 
 function isPostImage(value: string): boolean {

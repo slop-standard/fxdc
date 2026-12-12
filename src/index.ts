@@ -1,12 +1,19 @@
 import { Hono, type Context } from 'hono';
 import { TtlCache } from './cache';
 import { fetchEmbedData, type EmbedData } from './dcinside';
+import { OutboundBusyError } from './http';
 import { decodeImageToken, encodeImageToken, isAllowedImageUrl, primeImageCache, proxyMedia } from './image-proxy';
+import { normalizePublicOrigin } from './origin';
 import { MAX_EMBED_IMAGES, renderEmbed } from './render';
 
 const ROOT_REDIRECT_URL = 'https://dcinside.com';
 const CACHE_TTL_MS = 10 * 60 * 1000;
 const CACHE_MAX_SIZE = 512;
+const PUBLIC_ORIGIN = normalizePublicOrigin(process.env.PUBLIC_ORIGIN);
+
+if (process.env.PUBLIC_ORIGIN !== undefined && PUBLIC_ORIGIN === null) {
+  console.warn('ignoring invalid PUBLIC_ORIGIN: %s', process.env.PUBLIC_ORIGIN);
+}
 
 const embedCache = new TtlCache<EmbedData>({
   ttlMs: CACHE_TTL_MS,
@@ -16,16 +23,6 @@ const embedCache = new TtlCache<EmbedData>({
 const app = new Hono();
 
 app.get('/health', (c) => c.text('ok'));
-
-app.get('/image', async (c) => {
-  const url = c.req.query('url');
-
-  if (url === undefined || !isAllowedImageUrl(url)) {
-    return c.text('Invalid image URL', 400);
-  }
-
-  return serveMedia(c, url);
-});
 
 app.get('/i/:token', async (c) => {
   const url = decodeImageToken(c.req.param('token'));
@@ -53,8 +50,19 @@ async function serveMedia(c: Context, url: string, forceVideo = false): Promise<
   try {
     return await proxyMedia(url, c.req.header('range') ?? null, forceVideo);
   } catch (error) {
+    if (error instanceof OutboundBusyError) {
+      return c.text('Server busy', 503, {
+        'Cache-Control': 'no-store',
+        'Retry-After': '5',
+      });
+    }
+
     console.warn('failed to proxy media: url=%s error=%o', url, error);
-    return c.text('Failed to fetch media', 502);
+
+    return c.text('Failed to fetch media', 502, {
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    });
   }
 }
 
@@ -161,7 +169,13 @@ async function embedOrRedirect(c: Context, targetUrl: string, postNo: number | n
   const userAgent = (c.req.header('user-agent') ?? '').toLowerCase();
 
   if (!userAgent.includes('discordbot')) {
-    return c.redirect(targetUrl, 302);
+    return new Response(null, {
+      status: 302,
+      headers: {
+        Location: targetUrl,
+        'Cache-Control': 'no-store',
+      },
+    });
   }
 
   const requestUrl = new URL(c.req.url);
@@ -185,22 +199,28 @@ async function embedOrRedirect(c: Context, targetUrl: string, postNo: number | n
     }
   }
 
-  return c.html(
-    renderEmbed(data, {
-      canonicalUrl,
-      proxyImage: (imageUrl) => {
-        if (!isAllowedImageUrl(imageUrl)) {
-          return imageUrl;
-        }
+  const html = renderEmbed(data, {
+    canonicalUrl,
+    proxyImage: (imageUrl) => {
+      if (!isAllowedImageUrl(imageUrl)) {
+        return imageUrl;
+      }
 
-        const token = encodeImageToken(imageUrl);
+      const token = encodeImageToken(imageUrl);
 
-        return videoUrls.has(imageUrl)
-          ? `${origin}/v/${token}.mp4`
-          : `${origin}/i/${token}`;
-      },
-    }),
-  );
+      return videoUrls.has(imageUrl)
+        ? `${origin}/v/${token}.mp4`
+        : `${origin}/i/${token}`;
+    },
+  });
+
+  return c.body(html, 200, {
+    'Content-Type': 'text/html; charset=UTF-8',
+    'Cache-Control': 'no-store',
+    'Content-Security-Policy': "default-src 'none'",
+    'X-Content-Type-Options': 'nosniff',
+    Vary: 'User-Agent',
+  });
 }
 
 function parsePostNo(value: string | undefined): number | null {
@@ -214,45 +234,7 @@ function parsePostNo(value: string | undefined): number | null {
 }
 
 function getPublicOrigin(c: Context): string {
-  const url = new URL(c.req.url);
-  const host = firstHeaderValue(c.req.header('x-forwarded-host')) ?? url.host;
-  const proto =
-    cloudflareScheme(c) ??
-    firstHeaderValue(c.req.header('x-forwarded-proto')) ??
-    url.protocol.slice(0, -1);
-
-  return `${proto}://${host}`;
-}
-
-function cloudflareScheme(c: Context): string | undefined {
-  const visitor = c.req.header('cf-visitor');
-
-  if (visitor === undefined) {
-    return undefined;
-  }
-
-  try {
-    const parsed: unknown = JSON.parse(visitor);
-
-    if (
-      typeof parsed === 'object' &&
-      parsed !== null &&
-      'scheme' in parsed &&
-      typeof parsed.scheme === 'string'
-    ) {
-      return parsed.scheme;
-    }
-  } catch {
-    return undefined;
-  }
-
-  return undefined;
-}
-
-function firstHeaderValue(value: string | undefined): string | undefined {
-  const first = value?.split(',')[0]?.trim();
-
-  return first === undefined || first === '' ? undefined : first;
+  return PUBLIC_ORIGIN ?? new URL(c.req.url).origin;
 }
 
 const port = Number(process.env.PORT ?? 3000);

@@ -1,4 +1,10 @@
 import { getOrFetchImage, type ImageData } from './image-cache';
+import {
+  acquireOutboundSlot,
+  fetchWithRedirects,
+  readBodyWithLimit,
+  withOutboundSlot,
+} from './http';
 
 const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) ' +
@@ -10,6 +16,11 @@ const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_VIDEO_BYTES = 50 * 1024 * 1024;
 const ALLOWED_HOSTS = ['dcinside.co.kr', 'dcinside.com'];
 const VIDEO_REFERER = 'https://gall.dcinside.com/';
+const MEDIA_SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'Content-Security-Policy': "default-src 'none'; sandbox",
+  'Referrer-Policy': 'no-referrer',
+};
 
 export function isAllowedImageUrl(value: string): boolean {
   try {
@@ -69,85 +80,129 @@ export async function proxyImage(url: string): Promise<Response> {
 
   return new Response(image.body, {
     headers: {
+      ...MEDIA_SECURITY_HEADERS,
       'Content-Type': image.contentType,
       'Content-Disposition': 'inline',
       'Cache-Control': 'public, max-age=86400',
-      'X-Content-Type-Options': 'nosniff',
     },
   });
 }
 
 async function proxyVideo(url: string, range: string | null): Promise<Response> {
-  const response = await fetch(url, {
-    headers: {
-      'User-Agent': USER_AGENT,
-      Referer: VIDEO_REFERER,
-      Accept: 'video/mp4,video/*;q=0.9,*/*;q=0.8',
-      'Accept-Encoding': 'identity',
-      ...(range === null ? {} : { Range: range }),
-    },
-    redirect: 'follow',
-    signal: AbortSignal.timeout(60_000),
-  });
+  const release = acquireOutboundSlot();
 
-  if (!response.ok || response.body === null) {
-    throw new Error(`video host responded with ${response.status}`);
-  }
+  try {
+    const { response } = await fetchWithRedirects(
+      url,
+      {
+        headers: {
+          'User-Agent': USER_AGENT,
+          Referer: VIDEO_REFERER,
+          Accept: 'video/mp4,video/*;q=0.9,*/*;q=0.8',
+          'Accept-Encoding': 'identity',
+          ...(range === null ? {} : { Range: range }),
+        },
+        signal: AbortSignal.timeout(60_000),
+      },
+      (value) => isAllowedImageUrl(value.href),
+    );
 
-  if (!isAllowedImageUrl(response.url)) {
-    throw new Error(`video redirected to a disallowed host: ${response.url}`);
-  }
-
-  const contentLength = Number(response.headers.get('content-length') ?? '0');
-
-  if (contentLength > MAX_VIDEO_BYTES) {
-    throw new Error(`video is too large: ${contentLength} bytes`);
-  }
-
-  const upstreamType = response.headers.get('content-type') ?? '';
-  const contentType = upstreamType.startsWith('video/') ? upstreamType : 'video/mp4';
-  const headers = new Headers({
-    'Content-Type': contentType,
-    'Content-Disposition': 'inline',
-    'Cache-Control': 'public, max-age=3600',
-    'Accept-Ranges': 'bytes',
-    'X-Content-Type-Options': 'nosniff',
-  });
-
-  for (const name of ['Content-Length', 'Content-Range', 'Last-Modified', 'ETag']) {
-    const value = response.headers.get(name);
-
-    if (value !== null) {
-      headers.set(name, value);
+    if (!response.ok || response.body === null) {
+      throw new Error(`video host responded with ${response.status}`);
     }
-  }
 
-  return new Response(
-    contentLength === 0 ? limitVideoBody(response.body, MAX_VIDEO_BYTES) : response.body,
-    {
+    const contentLength = Number(response.headers.get('content-length') ?? '0');
+
+    if (contentLength > MAX_VIDEO_BYTES) {
+      await discardBody(response);
+      throw new Error(`video is too large: ${contentLength} bytes`);
+    }
+
+    const upstreamType = (response.headers.get('content-type') ?? '')
+      .split(';')[0]
+      ?.trim()
+      .toLowerCase();
+
+    if (upstreamType === undefined || !upstreamType.startsWith('video/')) {
+      await discardBody(response);
+      throw new Error(`video host returned non-video content: ${upstreamType ?? 'unknown'}`);
+    }
+
+    const headers = new Headers({
+      ...MEDIA_SECURITY_HEADERS,
+      'Content-Type': upstreamType,
+      'Content-Disposition': 'inline',
+      'Cache-Control': 'public, max-age=3600',
+      'Accept-Ranges': 'bytes',
+    });
+
+    for (const name of ['Content-Length', 'Content-Range', 'Last-Modified', 'ETag']) {
+      const value = response.headers.get(name);
+
+      if (value !== null) {
+        headers.set(name, value);
+      }
+    }
+
+    return new Response(limitVideoBody(response.body, MAX_VIDEO_BYTES, release), {
       status: response.status,
       headers,
-    },
-  );
+    });
+  } catch (error) {
+    release();
+    throw error;
+  }
 }
 
-function limitVideoBody(body: ReadableStream<Uint8Array>, limit: number): ReadableStream<Uint8Array> {
+function limitVideoBody(
+  body: ReadableStream<Uint8Array>,
+  limit: number,
+  release: () => void,
+): ReadableStream<Uint8Array> {
+  const reader = body.getReader();
   let total = 0;
+  let released = false;
 
-  return body.pipeThrough(
-    new TransformStream<Uint8Array, Uint8Array>({
-      transform(chunk, controller) {
-        total += chunk.byteLength;
+  const releaseOnce = (): void => {
+    if (released) {
+      return;
+    }
+
+    released = true;
+    release();
+  };
+
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+
+        if (done) {
+          releaseOnce();
+          controller.close();
+          return;
+        }
+
+        total += value.byteLength;
 
         if (total > limit) {
+          releaseOnce();
+          await reader.cancel();
           controller.error(new Error('video is too large'));
           return;
         }
 
-        controller.enqueue(chunk);
-      },
-    }),
-  );
+        controller.enqueue(value);
+      } catch (error) {
+        releaseOnce();
+        controller.error(error);
+      }
+    },
+    async cancel(reason) {
+      releaseOnce();
+      await reader.cancel(reason);
+    },
+  });
 }
 
 export function primeImageCache(url: string): void {
@@ -157,48 +212,52 @@ export function primeImageCache(url: string): void {
 }
 
 async function fetchImageData(url: string): Promise<ImageData> {
-  const response = await fetch(url, {
-    headers: {
-      'User-Agent': USER_AGENT,
-      Referer: 'https://gall.dcinside.com/',
-      Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
-      'Accept-Encoding': 'identity',
-    },
-    redirect: 'follow',
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  return withOutboundSlot(async () => {
+    const { response } = await fetchWithRedirects(
+      url,
+      {
+        headers: {
+          'User-Agent': USER_AGENT,
+          Referer: 'https://gall.dcinside.com/',
+          Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+          'Accept-Encoding': 'identity',
+        },
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      },
+      (value) => isAllowedImageUrl(value.href),
+    );
+
+    if (!response.ok) {
+      throw new Error(`image host responded with ${response.status}`);
+    }
+
+    const contentLength = Number(response.headers.get('content-length') ?? '0');
+
+    if (contentLength > MAX_IMAGE_BYTES) {
+      await discardBody(response);
+      throw new Error(`image is too large: ${contentLength} bytes`);
+    }
+
+    const body = await readBodyWithLimit(response, MAX_IMAGE_BYTES);
+    const contentType = detectImageType(body);
+
+    if (contentType === null) {
+      throw new Error('image host returned unsupported content');
+    }
+
+    return { body, contentType };
   });
+}
 
-  if (!response.ok) {
-    throw new Error(`image host responded with ${response.status}`);
-  }
-
-  if (!isAllowedImageUrl(response.url)) {
-    throw new Error(`image redirected to a disallowed host: ${response.url}`);
-  }
-
-  const contentLength = Number(response.headers.get('content-length') ?? '0');
-
-  if (contentLength > MAX_IMAGE_BYTES) {
-    throw new Error(`image is too large: ${contentLength} bytes`);
-  }
-
-  const body = new Uint8Array(await response.arrayBuffer());
-
-  if (body.byteLength > MAX_IMAGE_BYTES) {
-    throw new Error(`image is too large: ${body.byteLength} bytes`);
-  }
-
-  const contentType =
-    detectImageType(body) ?? response.headers.get('content-type') ?? 'application/octet-stream';
-
-  return { body, contentType };
+async function discardBody(response: Response): Promise<void> {
+  await response.body?.cancel().catch(() => undefined);
 }
 
 function isAllowedHost(hostname: string): boolean {
   return ALLOWED_HOSTS.some((host) => hostname === host || hostname.endsWith(`.${host}`));
 }
 
-function detectImageType(body: Uint8Array): string | null {
+export function detectImageType(body: Uint8Array): string | null {
   if (body[0] === 0xff && body[1] === 0xd8 && body[2] === 0xff) {
     return 'image/jpeg';
   }
@@ -222,6 +281,17 @@ function detectImageType(body: Uint8Array): string | null {
     body[11] === 0x50
   ) {
     return 'image/webp';
+  }
+
+  if (
+    body[4] === 0x66 &&
+    body[5] === 0x74 &&
+    body[6] === 0x79 &&
+    body[7] === 0x70 &&
+    ((body[8] === 0x61 && body[9] === 0x76 && body[10] === 0x69 && body[11] === 0x66) ||
+      (body[8] === 0x61 && body[9] === 0x76 && body[10] === 0x69 && body[11] === 0x73))
+  ) {
+    return 'image/avif';
   }
 
   return null;
