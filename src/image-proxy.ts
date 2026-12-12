@@ -118,19 +118,18 @@ async function proxyVideo(url: string, range: string | null): Promise<Response> 
       throw new Error(`video is too large: ${contentLength} bytes`);
     }
 
-    const upstreamType = (response.headers.get('content-type') ?? '')
-      .split(';')[0]
-      ?.trim()
-      .toLowerCase();
+    const contentType = normalizeVideoContentType(response.headers.get('content-type'));
 
-    if (upstreamType === undefined || !upstreamType.startsWith('video/')) {
+    if (contentType === null) {
       await discardBody(response);
-      throw new Error(`video host returned non-video content: ${upstreamType ?? 'unknown'}`);
+      throw new Error(
+        `video host returned non-video content: ${response.headers.get('content-type') ?? 'unknown'}`,
+      );
     }
 
     const headers = new Headers({
       ...MEDIA_SECURITY_HEADERS,
-      'Content-Type': upstreamType,
+      'Content-Type': contentType,
       'Content-Disposition': 'inline',
       'Cache-Control': 'public, max-age=3600',
       'Accept-Ranges': 'bytes',
@@ -255,6 +254,20 @@ async function discardBody(response: Response): Promise<void> {
 
 function isAllowedHost(hostname: string): boolean {
   return ALLOWED_HOSTS.some((host) => hostname === host || hostname.endsWith(`.${host}`));
+}
+
+function normalizeVideoContentType(value: string | null): string | null {
+  const contentType = value?.split(';')[0]?.trim().toLowerCase() ?? '';
+
+  if (contentType.startsWith('video/')) {
+    return contentType;
+  }
+
+  if (contentType === 'application/octet-stream' || contentType === 'binary/octet-stream') {
+    return 'video/mp4';
+  }
+
+  return null;
 }
 
 export function detectImageType(body: Uint8Array): string | null {
