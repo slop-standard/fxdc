@@ -1,10 +1,5 @@
 import { getOrFetchImage, type ImageData } from './image-cache';
-import {
-  acquireOutboundSlot,
-  fetchWithRedirects,
-  readBodyWithLimit,
-  withOutboundSlot,
-} from './http';
+import { fetchWithRedirects, readBodyWithLimit, withOutboundSlot } from './http';
 
 const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) ' +
@@ -16,9 +11,13 @@ const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_VIDEO_BYTES = 50 * 1024 * 1024;
 const ALLOWED_HOSTS = ['dcinside.co.kr', 'dcinside.com'];
 const VIDEO_REFERER = 'https://gall.dcinside.com/';
-const MEDIA_SECURITY_HEADERS = {
+const IMAGE_SECURITY_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
   'Content-Security-Policy': "default-src 'none'; sandbox",
+  'Referrer-Policy': 'no-referrer',
+};
+const VIDEO_SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer',
 };
 
@@ -80,7 +79,7 @@ export async function proxyImage(url: string): Promise<Response> {
 
   return new Response(image.body, {
     headers: {
-      ...MEDIA_SECURITY_HEADERS,
+      ...IMAGE_SECURITY_HEADERS,
       'Content-Type': image.contentType,
       'Content-Disposition': 'inline',
       'Cache-Control': 'public, max-age=86400',
@@ -89,9 +88,7 @@ export async function proxyImage(url: string): Promise<Response> {
 }
 
 async function proxyVideo(url: string, range: string | null): Promise<Response> {
-  const release = acquireOutboundSlot();
-
-  try {
+  return withOutboundSlot(async () => {
     const { response } = await fetchWithRedirects(
       url,
       {
@@ -111,11 +108,11 @@ async function proxyVideo(url: string, range: string | null): Promise<Response> 
       throw new Error(`video host responded with ${response.status}`);
     }
 
-    const contentLength = Number(response.headers.get('content-length') ?? '0');
+    const declaredLength = Number(response.headers.get('content-length') ?? '0');
 
-    if (contentLength > MAX_VIDEO_BYTES) {
+    if (declaredLength > MAX_VIDEO_BYTES) {
       await discardBody(response);
-      throw new Error(`video is too large: ${contentLength} bytes`);
+      throw new Error(`video is too large: ${declaredLength} bytes`);
     }
 
     const contentType = normalizeVideoContentType(response.headers.get('content-type'));
@@ -127,15 +124,17 @@ async function proxyVideo(url: string, range: string | null): Promise<Response> 
       );
     }
 
+    const body = await readBodyWithLimit(response, MAX_VIDEO_BYTES);
     const headers = new Headers({
-      ...MEDIA_SECURITY_HEADERS,
+      ...VIDEO_SECURITY_HEADERS,
       'Content-Type': contentType,
       'Content-Disposition': 'inline',
       'Cache-Control': 'public, max-age=3600',
       'Accept-Ranges': 'bytes',
+      'Content-Length': String(body.byteLength),
     });
 
-    for (const name of ['Content-Length', 'Content-Range', 'Last-Modified', 'ETag']) {
+    for (const name of ['Content-Range', 'Last-Modified', 'ETag']) {
       const value = response.headers.get(name);
 
       if (value !== null) {
@@ -143,66 +142,13 @@ async function proxyVideo(url: string, range: string | null): Promise<Response> 
       }
     }
 
-    return new Response(limitVideoBody(response.body, MAX_VIDEO_BYTES, release), {
+    return new Response(body, {
       status: response.status,
       headers,
     });
-  } catch (error) {
-    release();
-    throw error;
-  }
-}
-
-function limitVideoBody(
-  body: ReadableStream<Uint8Array>,
-  limit: number,
-  release: () => void,
-): ReadableStream<Uint8Array> {
-  const reader = body.getReader();
-  let total = 0;
-  let released = false;
-
-  const releaseOnce = (): void => {
-    if (released) {
-      return;
-    }
-
-    released = true;
-    release();
-  };
-
-  return new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      try {
-        const { done, value } = await reader.read();
-
-        if (done) {
-          releaseOnce();
-          controller.close();
-          return;
-        }
-
-        total += value.byteLength;
-
-        if (total > limit) {
-          releaseOnce();
-          await reader.cancel();
-          controller.error(new Error('video is too large'));
-          return;
-        }
-
-        controller.enqueue(value);
-      } catch (error) {
-        releaseOnce();
-        controller.error(error);
-      }
-    },
-    async cancel(reason) {
-      releaseOnce();
-      await reader.cancel(reason);
-    },
   });
 }
+
 
 export function primeImageCache(url: string): void {
   getOrFetchImage(url, () => fetchImageData(url)).catch((error: unknown) => {
